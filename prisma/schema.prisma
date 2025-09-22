@@ -4,15 +4,18 @@ generator client {
 }
 
 datasource db {
-  provider = "postgresql"
-  url      = env("DATABASE_URL")
+  provider = "sqlite"
+  url      = "file:./dev.db"
 }
 
 model User {
   id            String      @id @default(cuid())
   email         String      @unique
   name          String?
+  phoneNumber   String?     // For SMS notifications
   portfolios    Portfolio[]  // Relation to Portfolio
+  alerts        Alert[]     // Relation to Alert
+  deviceTokens  DeviceToken[] // Relation to DeviceToken
   createdAt     DateTime    @default(now())
   updatedAt     DateTime    @updatedAt
 }
@@ -63,4 +66,82 @@ model PortfolioValue {
   portfolio   Portfolio @relation(fields: [portfolioId], references: [id])
   value       Float
   date        DateTime @default(now())
+}
+
+model Alert {
+  id          String      @id @default(cuid())
+  userId      String
+  user        User        @relation(fields: [userId], references: [id])
+  symbol      String      // Asset symbol (e.g., "btcusdt")
+  name        String      // User-defined alert name
+  condition   AlertCondition
+  value       Float       // Target price or percentage
+  isActive    Boolean     @default(true)
+  deliveryMethods AlertDeliveryMethod[]
+  triggers    AlertTrigger[]
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+  triggeredAt DateTime?   // When the alert was last triggered
+  lastChecked DateTime?   // Last time we checked this alert
+  
+  @@index([userId, isActive])
+  @@index([symbol, isActive])
+}
+
+model AlertDeliveryMethod {
+  id        String   @id @default(cuid())
+  alertId   String
+  alert     Alert    @relation(fields: [alertId], references: [id], onDelete: Cascade)
+  type      DeliveryType
+  config    Json?    // Additional configuration (email, push token, etc.)
+  isEnabled Boolean  @default(true)
+  createdAt DateTime @default(now())
+  
+  @@index([alertId])
+}
+
+model AlertTrigger {
+  id        String   @id @default(cuid())
+  alertId   String
+  alert     Alert    @relation(fields: [alertId], references: [id])
+  symbol    String
+  price     Float
+  condition AlertCondition
+  value     Float
+  triggeredAt DateTime @default(now())
+  deliveredAt DateTime?
+  deliveryStatus Json? // Track delivery status for each method
+  
+  @@index([alertId])
+  @@index([triggeredAt])
+}
+
+enum AlertCondition {
+  PRICE_ABOVE
+  PRICE_BELOW
+  PRICE_CHANGE_PERCENT_UP
+  PRICE_CHANGE_PERCENT_DOWN
+  VOLUME_SPIKE
+  TECHNICAL_LEVEL_BREAK
+}
+
+model DeviceToken {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  token     String   @unique
+  platform  String   // 'ios', 'android', 'web'
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+  @@index([token])
+}
+
+enum DeliveryType {
+  IN_APP
+  EMAIL
+  PUSH_NOTIFICATION
+  SMS
 }
