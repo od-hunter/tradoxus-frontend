@@ -29,13 +29,12 @@ import {
   TrendingUp,
   TrendingDown
 } from 'lucide-react';
-import { mockAPI } from '@/lib/mock-api';
-import type { Alert, Stock } from '@/lib/mock-data';
+import type { Alert, CreateAlertRequest, UpdateAlertRequest, AlertCondition } from '@/lib/types/alerts';
+import { useAlerts } from '@/hooks/use-alerts';
+import { AlertForm } from '@/components/alerts/alert-form';
 
 export default function AlertsPage() {
-  const [alerts, setAlerts] = useState<Alert[]>([]);
-  const [stocks, setStocks] = useState<Stock[]>([]);
-  const [loading, setLoading] = useState(true);
+  const { alerts, isLoading, createAlert, updateAlert, deleteAlert, toggleAlert } = useAlerts();
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [viewAlert, setViewAlert] = useState<Alert | null>(null);
   const [editAlert, setEditAlert] = useState<Alert | null>(null);
@@ -44,67 +43,17 @@ export default function AlertsPage() {
     condition: '',
     targetValue: ''
   });
-  const [alertForm, setAlertForm] = useState({
-    name: '',
-    symbol: '',
-    condition: '',
-    targetValue: '',
-    deliveryMethods: ['email']
-  });
 
-  useEffect(() => {
-    loadAlertsData();
-  }, []);
+  useEffect(() => {}, []);
 
-  const loadAlertsData = async () => {
-    try {
-      setLoading(true);
-      const [alertsData, stocksData] = await Promise.all([
-        mockAPI.getAlerts('user-1'),
-        mockAPI.getStocks()
-      ]);
-      
-      setAlerts(alertsData);
-      setStocks(stocksData);
-    } catch (error) {
-      console.error('Error loading alerts data:', error);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleCreateAlert = async (e: React.FormEvent) => {
-    e.preventDefault();
-    try {
-      const alert = await mockAPI.createAlert('user-1', {
-        name: alertForm.name,
-        symbol: alertForm.symbol,
-        condition: alertForm.condition,
-        targetValue: parseFloat(alertForm.targetValue),
-        isActive: true,
-        deliveryMethods: alertForm.deliveryMethods
-      });
-      
-      setAlerts(prev => [alert, ...prev]);
-      setAlertForm({
-        name: '',
-        symbol: '',
-        condition: '',
-        targetValue: '',
-        deliveryMethods: ['email']
-      });
-      setShowCreateForm(false);
-    } catch (error) {
-      console.error('Error creating alert:', error);
-    }
+  const handleCreateAlert = async (data: CreateAlertRequest) => {
+    await createAlert(data);
+    setShowCreateForm(false);
   };
 
   const handleToggleAlert = async (alertId: string) => {
     try {
-      const updatedAlert = await mockAPI.toggleAlert(alertId);
-      setAlerts(prev => prev.map(alert => 
-        alert.id === alertId ? updatedAlert : alert
-      ));
+      await toggleAlert(alertId);
     } catch (error) {
       console.error('Error toggling alert:', error);
     }
@@ -112,8 +61,7 @@ export default function AlertsPage() {
 
   const handleDeleteAlert = async (alertId: string) => {
     try {
-      await mockAPI.deleteAlert(alertId);
-      setAlerts(prev => prev.filter(alert => alert.id !== alertId));
+      await deleteAlert(alertId);
     } catch (error) {
       console.error('Error deleting alert:', error);
     }
@@ -131,12 +79,13 @@ export default function AlertsPage() {
   const saveEdit = async () => {
     if (!editAlert) return;
     try {
-      const updated = await mockAPI.updateAlert(editAlert.id, {
+      const updatePayload: UpdateAlertRequest = {
+        id: editAlert.id,
         name: editForm.name,
-        condition: editForm.condition as any,
-        targetValue: parseFloat(editForm.targetValue)
-      });
-      setAlerts(prev => prev.map(a => a.id === updated.id ? { ...a, ...updated } : a));
+        condition: editForm.condition as unknown as AlertCondition,
+        value: Number.parseFloat(editForm.targetValue),
+      };
+      await updateAlert(updatePayload);
       setEditAlert(null);
     } catch (error) {
       console.error('Error updating alert:', error);
@@ -150,29 +99,29 @@ export default function AlertsPage() {
     }).format(amount);
   };
 
-  const getConditionText = (condition: string, targetValue: number) => {
+  const getConditionText = (condition: string, value: number) => {
     switch (condition) {
       case 'PRICE_ABOVE':
-        return `Above ${formatCurrency(targetValue)}`;
+        return `Above ${formatCurrency(value)}`;
       case 'PRICE_BELOW':
-        return `Below ${formatCurrency(targetValue)}`;
+        return `Below ${formatCurrency(value)}`;
       case 'PRICE_CHANGE_PERCENT_UP':
-        return `+${targetValue}%`;
+        return `+${value}%`;
       case 'PRICE_CHANGE_PERCENT_DOWN':
-        return `-${targetValue}%`;
+        return `-${value}%`;
       case 'VOLUME_SPIKE':
-        return `${targetValue}x volume`;
+        return `${value}x volume`;
       case 'TECHNICAL_LEVEL_BREAK':
-        return `Break ${formatCurrency(targetValue)}`;
+        return `Break ${formatCurrency(value)}`;
       default:
         return condition;
     }
   };
 
-  if (loading) {
+  if (isLoading) {
     return (
       <div className="flex items-center justify-center min-h-screen">
-        <div className="animate-spin rounded-full h-32 w-32 border-b-2 border-primary"></div>
+        <div className="animate-spin rounded-full h-32 w-32 border-b-2 border-primary" />
       </div>
     );
   }
@@ -196,83 +145,16 @@ export default function AlertsPage() {
       </div>
 
       <div className="p-6">
-        {/* Create Alert Form */}
+        {/* Create Alert Modal */}
         {showCreateForm && (
-          <Card className="mb-6">
-            <CardHeader>
-              <CardTitle>Create New Alert</CardTitle>
-              <CardDescription>Set up a price alert for any asset</CardDescription>
-            </CardHeader>
-            <CardContent>
-              <form onSubmit={handleCreateAlert} className="space-y-4">
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div>
-                    <Label htmlFor="name">Alert Name</Label>
-                    <Input
-                      id="name"
-                      value={alertForm.name}
-                      onChange={(e) => setAlertForm(prev => ({ ...prev, name: e.target.value }))}
-                      placeholder="e.g., AAPL Price Alert"
-                      required
-                    />
-                  </div>
-                  <div>
-                    <Label htmlFor="symbol">Symbol</Label>
-                    <Select onValueChange={(value) => setAlertForm(prev => ({ ...prev, symbol: value }))}>
-                      <SelectTrigger>
-                        <SelectValue placeholder="Select an asset" />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {stocks.map(stock => (
-                          <SelectItem key={stock.symbol} value={stock.symbol}>
-                            {stock.symbol} - {stock.name}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div>
-                    <Label htmlFor="condition">Condition</Label>
-                    <Select onValueChange={(value) => setAlertForm(prev => ({ ...prev, condition: value }))}>
-                      <SelectTrigger>
-                        <SelectValue placeholder="Select condition" />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="PRICE_ABOVE">Price Above</SelectItem>
-                        <SelectItem value="PRICE_BELOW">Price Below</SelectItem>
-                        <SelectItem value="PRICE_CHANGE_PERCENT_UP">Price Up %</SelectItem>
-                        <SelectItem value="PRICE_CHANGE_PERCENT_DOWN">Price Down %</SelectItem>
-                        <SelectItem value="VOLUME_SPIKE">Volume Spike</SelectItem>
-                        <SelectItem value="TECHNICAL_LEVEL_BREAK">Technical Break</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  <div>
-                    <Label htmlFor="targetValue">Target Value</Label>
-                    <Input
-                      id="targetValue"
-                      type="number"
-                      step="0.01"
-                      value={alertForm.targetValue}
-                      onChange={(e) => setAlertForm(prev => ({ ...prev, targetValue: e.target.value }))}
-                      placeholder="0.00"
-                      required
-                    />
-                  </div>
-                </div>
-
-                <div className="flex space-x-4">
-                  <Button type="submit">Create Alert</Button>
-                  <Button type="button" variant="outline" onClick={() => setShowCreateForm(false)}>
-                    Cancel
-                  </Button>
-                </div>
-              </form>
-            </CardContent>
-          </Card>
+          <AlertDialog open={showCreateForm} onOpenChange={setShowCreateForm}>
+            <AlertDialogContent className="mx-0 p-0 sm:mx-auto max-w-2xl max-h-[90vh] overflow-y-auto">
+              <AlertForm
+                onSubmit={handleCreateAlert}
+                onCancel={() => setShowCreateForm(false)}
+              />
+            </AlertDialogContent>
+          </AlertDialog>
         )}
 
         {/* Alerts List */}
@@ -282,16 +164,13 @@ export default function AlertsPage() {
               <CardContent className="p-4">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center space-x-4">
-                    <div className="w-12 h-12 bg-gray-100 rounded-full flex items-center justify-center">
+                    <div className="w-12 h-12 bg-gray-400 rounded-full flex items-center justify-center">
                       <span className="font-medium">{alert.symbol}</span>
                     </div>
                     <div>
                       <p className="font-medium">{alert.name}</p>
                       <p className="text-sm text-gray-600">
-                        {getConditionText(alert.condition, alert.targetValue)}
-                      </p>
-                      <p className="text-xs text-gray-500">
-                        Current: {formatCurrency(alert.currentPrice)}
+                        {getConditionText(String(alert.condition), (alert as any).value)}
                       </p>
                     </div>
                   </div>
@@ -340,9 +219,8 @@ export default function AlertsPage() {
                   <div className="space-y-2">
                     <div className="text-sm"><span className="font-medium">Name:</span> {viewAlert.name}</div>
                     <div className="text-sm"><span className="font-medium">Symbol:</span> {viewAlert.symbol}</div>
-                    <div className="text-sm"><span className="font-medium">Condition:</span> {getConditionText(viewAlert.condition, viewAlert.targetValue)}</div>
+                    <div className="text-sm"><span className="font-medium">Condition:</span> {getConditionText(String(viewAlert.condition), (viewAlert as any).value)}</div>
                     <div className="text-sm"><span className="font-medium">Active:</span> {viewAlert.isActive ? 'Yes' : 'No'}</div>
-                    <div className="text-sm"><span className="font-medium">Current Price:</span> {formatCurrency(viewAlert.currentPrice)}</div>
                   </div>
                 )}
               </AlertDialogDescription>

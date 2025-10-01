@@ -1,4 +1,5 @@
-import { AlertNotification, DeliveryType } from '../types/alerts';
+import type { AlertNotification } from '../types/alerts';
+import { DeliveryType } from '../types/alerts';
 import { EmailService } from './email-service';
 import { SMSService } from './sms-service';
 import { PushService } from './push-service';
@@ -8,14 +9,76 @@ import type { DeviceToken } from '@prisma/client';
 export class NotificationService {
   private inAppNotifications: AlertNotification[] = [];
   private subscribers: ((notification: AlertNotification) => void)[] = [];
+  private retryQueue: Array<{ notification: AlertNotification; attempts: number; nextRetry: number }> = [];
+  private maxRetries = 3;
+  private retryDelayMs = 5000; // 5 seconds
 
   // Send alert notification through all enabled delivery methods
   async sendAlertNotification(notification: AlertNotification): Promise<void> {
     const promises = notification.deliveryMethods.map(method => 
-      this.sendNotification(notification, method)
+      this.sendNotificationWithRetry(notification, method)
     );
 
     await Promise.allSettled(promises);
+  }
+
+  // Send notification with retry mechanism
+  private async sendNotificationWithRetry(notification: AlertNotification, method: DeliveryType): Promise<void> {
+    try {
+      await this.sendNotification(notification, method);
+    } catch (error) {
+      console.error(`Failed to send ${method} notification, adding to retry queue:`, error);
+      this.addToRetryQueue(notification, method);
+    }
+  }
+
+  // Add failed notification to retry queue
+  private addToRetryQueue(notification: AlertNotification, method: DeliveryType): void {
+    const retryItem = {
+      notification: { ...notification, deliveryMethods: [method] },
+      attempts: 0,
+      nextRetry: Date.now() + this.retryDelayMs
+    };
+    this.retryQueue.push(retryItem);
+  }
+
+  // Process retry queue
+  private async processRetryQueue(): Promise<void> {
+    const now = Date.now();
+    const itemsToRetry = this.retryQueue.filter(item => item.nextRetry <= now);
+    
+    for (const item of itemsToRetry) {
+      if (item.attempts >= this.maxRetries) {
+        console.error(`Max retries exceeded for notification ${item.notification.id}`);
+        this.removeFromRetryQueue(item);
+        continue;
+      }
+
+      try {
+        await this.sendNotification(item.notification, item.notification.deliveryMethods[0]);
+        this.removeFromRetryQueue(item);
+        console.log(`Successfully retried notification ${item.notification.id}`);
+      } catch (error) {
+        item.attempts++;
+        item.nextRetry = now + (this.retryDelayMs * (2 ** item.attempts)); // Exponential backoff
+        console.warn(`Retry ${item.attempts} failed for notification ${item.notification.id}, next retry in ${item.nextRetry - now}ms`);
+      }
+    }
+  }
+
+  // Remove item from retry queue
+  private removeFromRetryQueue(item: { notification: AlertNotification; attempts: number; nextRetry: number }): void {
+    const index = this.retryQueue.indexOf(item);
+    if (index > -1) {
+      this.retryQueue.splice(index, 1);
+    }
+  }
+
+  // Start retry processing
+  startRetryProcessing(): void {
+    setInterval(() => {
+      this.processRetryQueue();
+    }, 1000); // Check every second
   }
 
   // Send notification through specific delivery method
@@ -39,6 +102,7 @@ export class NotificationService {
       }
     } catch (error) {
       console.error(`Failed to send ${method} notification:`, error);
+      throw error; // Re-throw to trigger retry mechanism
     }
   }
 
@@ -53,13 +117,13 @@ export class NotificationService {
     }
 
     // Notify subscribers
-    this.subscribers.forEach(callback => {
+    for (const callback of this.subscribers) {
       try {
         callback(notification);
       } catch (error) {
         console.error('Error notifying subscriber:', error);
       }
-    });
+    }
 
     console.log(`In-app notification sent: ${notification.name} - ${notification.symbol}`);
   }

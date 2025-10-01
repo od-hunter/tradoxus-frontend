@@ -186,11 +186,11 @@ export default function TradingPage() {
                   </div>
 
                   {tradeForm.quantity && tradeForm.price && (
-                    <div className="p-3 bg-gray-50 rounded-lg">
+                    <div className="p-3 bg-gray-500 rounded-lg">
                       <div className="flex justify-between text-sm">
                         <span>Total Value:</span>
                         <span className="font-medium">
-                          {formatCurrency(parseFloat(tradeForm.quantity || '0') * parseFloat(tradeForm.price || '0'))}
+                          {formatCurrency(Number.parseFloat(tradeForm.quantity || '0') * Number.parseFloat(tradeForm.price || '0'))}
                         </span>
                       </div>
                     </div>
@@ -216,9 +216,9 @@ export default function TradingPage() {
                 <CardContent>
                   <div className="space-y-3">
                     {stocks.slice(0, 8).map((stock) => (
-                      <div key={stock.symbol} className="flex items-center justify-between p-3 border rounded-lg hover:bg-gray-50">
+                      <div key={stock.symbol} className="flex items-center justify-between p-3 border rounded-lg hover:bg-gray-400">
                         <div className="flex items-center space-x-3">
-                          <div className="w-10 h-10 bg-gray-100 rounded-full flex items-center justify-center">
+                          <div className="w-10 h-10 bg-gray-600 rounded-full flex items-center justify-center">
                             <span className="text-sm font-medium">{stock.symbol}</span>
                           </div>
                           <div>

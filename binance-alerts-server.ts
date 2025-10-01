@@ -1,15 +1,15 @@
 import WebSocket from 'ws';
-import http from 'http';
+import http from 'node:http';
 import winston from 'winston';
-import fs from 'fs';
-import path from 'path';
+import fs from 'node:fs';
+import path from 'node:path';
 import { AlertsService } from './lib/services/alerts';
 import { NotificationService } from './lib/services/notifications';
-import { Alert } from './lib/types/alerts';
+import type { Alert } from './lib/types/alerts';
 
 // Read coin pairs from assets.json at the project root
 const assetsPath = path.join(__dirname, 'assets.json');
-let COIN_PAIRS: any;
+let COIN_PAIRS: string[];
 try {
   COIN_PAIRS = JSON.parse(fs.readFileSync(assetsPath, 'utf-8'));
 } catch (err) {
@@ -30,15 +30,28 @@ const logger = winston.createLogger({
 const server = http.createServer();
 const wss = new WebSocket.Server({ server });
 
-let clients: WebSocket[] = [];
-let clientSelectedSymbol = new Map<WebSocket, string>(); // ws -> symbol
-let priceCache = new Map<string, { price: number; timestamp: number; change24h: number; volume24h: number; lastAccessed: number }>(); // symbol -> { price, timestamp, change24h, volume24h, lastAccessed }
-let previousPrices = new Map<string, { price: number; lastAccessed: number }>(); // symbol -> { price, lastAccessed }
-let volumeHistory = new Map<string, { volumes: number[]; lastAccessed: number }>(); // symbol -> { volumes, lastAccessed }
+const clients: WebSocket[] = [];
+const clientSelectedSymbol = new Map<WebSocket, string>(); // ws -> symbol
+const priceCache = new Map<string, { price: number; timestamp: number; change24h: number; volume24h: number; lastAccessed: number }>(); // symbol -> { price, timestamp, change24h, volume24h, lastAccessed }
+const previousPrices = new Map<string, { price: number; lastAccessed: number }>(); // symbol -> { price, lastAccessed }
+const volumeHistory = new Map<string, { volumes: number[]; lastAccessed: number }>(); // symbol -> { volumes, lastAccessed }
 let notificationService: NotificationService | null = null;
-let alertCache = new Map<string, Alert[]>();
+const alertCache = new Map<string, Alert[]>();
 let lastAlertRefresh = 0;
 const ALERT_CACHE_TTL = 30000; // 30 seconds
+
+// Deduplication: Track last trigger time per alert to prevent spam
+const alertLastTriggered = new Map<string, number>();
+const ALERT_COOLDOWN_MS = 60000; // 1 minute cooldown between triggers
+
+// Latency monitoring
+const latencyStats = {
+  totalTriggers: 0,
+  under2s: 0,
+  over2s: 0,
+  maxLatency: 0,
+  avgLatency: 0
+};
 
 // Memory management configuration
 const CLEANUP_INTERVAL = 60 * 60 * 1000; // 1 hour
@@ -50,7 +63,8 @@ let cleanupInterval: NodeJS.Timeout | null = null;
 async function initializeNotificationService() {
   try {
     notificationService = new NotificationService();
-    logger.info('Notification system initialized');
+    notificationService.startRetryProcessing();
+    logger.info('Notification system initialized with retry mechanism');
   } catch (error) {
     logger.error('Failed to initialize notification service:', (error as Error).message);
   }
@@ -61,9 +75,9 @@ function getActiveSymbols(): Set<string> {
   const activeSymbols = new Set<string>();
   
   // Get symbols from COIN_PAIRS
-  Object.keys(COIN_PAIRS).forEach(symbol => {
+  for (const symbol of Object.keys(COIN_PAIRS)) {
     activeSymbols.add(symbol.toLowerCase());
-  });
+  }
   
   // Get symbols from current WebSocket streams (if connected)
   if (binanceWS && isConnected) {
@@ -74,14 +88,16 @@ function getActiveSymbols(): Set<string> {
   return activeSymbols;
 }
 
-function evictOldestEntries(map: Map<string, any>, maxSize: number): void {
+function evictOldestEntries<T extends { lastAccessed: number }>(map: Map<string, T>, maxSize: number): void {
   if (map.size <= maxSize) return;
   
   const entries = Array.from(map.entries());
   entries.sort((a, b) => a[1].lastAccessed - b[1].lastAccessed);
   
   const toRemove = entries.slice(0, map.size - maxSize);
-  toRemove.forEach(([key]) => map.delete(key));
+  for (const [key] of toRemove) {
+    map.delete(key);
+  }
   
   logger.debug(`Evicted ${toRemove.length} oldest entries from map`);
 }
@@ -111,6 +127,16 @@ function cleanupInactiveSymbols(): void {
   for (const [symbol, data] of volumeHistory.entries()) {
     if (!activeSymbols.has(symbol)) {
       volumeHistory.delete(symbol);
+      cleanedCount++;
+    }
+  }
+  
+  // Clean up old alert trigger times (older than 24 hours)
+  const currentTime = Date.now();
+  const dayMs = 24 * 60 * 60 * 1000;
+  for (const [alertId, lastTriggered] of alertLastTriggered.entries()) {
+    if (currentTime - lastTriggered > dayMs) {
+      alertLastTriggered.delete(alertId);
       cleanedCount++;
     }
   }
@@ -171,10 +197,9 @@ async function getCachedAlertsForSymbol(symbol: string): Promise<Alert[]> {
       
       // Group by symbol
       for (const alert of allAlerts) {
-        if (!alertCache.has(alert.symbol)) {
-          alertCache.set(alert.symbol, []);
-        }
-        alertCache.get(alert.symbol)!.push(alert);
+        const existing = alertCache.get(alert.symbol) ?? [];
+        existing.push(alert);
+        alertCache.set(alert.symbol, existing);
       }
       
       lastAlertRefresh = now;
@@ -259,13 +284,13 @@ async function handlePriceUpdate(data: Buffer) {
     const message = JSON.parse(data.toString());
     
     // Handle combined stream format: {"stream":"<streamName>","data":<rawPayload>}
-    let tickerData;
+    let tickerData: { s: string; c: string; E: number; P: string; v: string } | undefined;
     if (message.stream && message.data) {
       // Combined stream format
-      tickerData = message.data;
+      tickerData = message.data as { s: string; c: string; E: number; P: string; v: string };
     } else if (message.e === '24hrTicker') {
       // Direct ticker format
-      tickerData = message;
+      tickerData = message as { s: string; c: string; E: number; P: string; v: string };
     } else {
       // Unknown format, skip
       return;
@@ -274,7 +299,7 @@ async function handlePriceUpdate(data: Buffer) {
     if (!tickerData) return;
 
     const { s: symbol, c: price, E: timestamp, P: change24h, v: volume24h } = tickerData;
-    const currentPrice = parseFloat(price);
+    const currentPrice = Number.parseFloat(price);
     const symbolLower = symbol.toLowerCase();
 
     const now = Date.now();
@@ -291,8 +316,8 @@ async function handlePriceUpdate(data: Buffer) {
     priceCache.set(symbolLower, {
       price: currentPrice,
       timestamp,
-      change24h: parseFloat(change24h) || 0,
-      volume24h: parseFloat(volume24h) || 0,
+      change24h: Number.parseFloat(change24h) || 0,
+      volume24h: Number.parseFloat(volume24h) || 0,
       lastAccessed: now
     });
 
@@ -300,7 +325,7 @@ async function handlePriceUpdate(data: Buffer) {
     if (volume24h) {
       const volumeData = volumeHistory.get(symbolLower);
       const volumes = volumeData?.volumes || [];
-      volumes.push(parseFloat(volume24h));
+      volumes.push(Number.parseFloat(volume24h));
       // Keep only last 24 hours of volume data (assuming 1 update per minute)
       if (volumes.length > MAX_VOLUME_HISTORY_LENGTH) {
         volumes.shift();
@@ -330,7 +355,38 @@ async function handlePriceUpdate(data: Buffer) {
           );
 
           if (result.triggered) {
-            logger.info(`Alert triggered: ${alert.name} - ${result.reason}`);
+            const now = Date.now();
+            const lastTriggered = alertLastTriggered.get(alert.id) || 0;
+            
+            // Check cooldown to prevent duplicate notifications
+            if (now - lastTriggered < ALERT_COOLDOWN_MS) {
+              logger.debug(`Alert ${alert.id} in cooldown, skipping notification`);
+              continue;
+            }
+            
+            // Measure latency from price update to alert trigger
+            const priceUpdateTime = tickerData.E || now;
+            const latency = now - priceUpdateTime;
+            
+            // Update latency stats
+            latencyStats.totalTriggers++;
+            if (latency <= 2000) {
+              latencyStats.under2s++;
+            } else {
+              latencyStats.over2s++;
+            }
+            latencyStats.maxLatency = Math.max(latencyStats.maxLatency, latency);
+            latencyStats.avgLatency = (latencyStats.avgLatency * (latencyStats.totalTriggers - 1) + latency) / latencyStats.totalTriggers;
+            
+            logger.info(`Alert triggered: ${alert.name} - ${result.reason} (latency: ${latency}ms)`);
+            
+            // Log latency performance every 10 triggers
+            if (latencyStats.totalTriggers % 10 === 0) {
+              logger.info(`Latency stats: ${latencyStats.under2s}/${latencyStats.totalTriggers} under 2s (${Math.round(latencyStats.under2s/latencyStats.totalTriggers*100)}%), avg: ${Math.round(latencyStats.avgLatency)}ms, max: ${latencyStats.maxLatency}ms`);
+            }
+            
+            // Update last triggered time
+            alertLastTriggered.set(alert.id, now);
             
             // Record the trigger
             updatePromises.push(AlertsService.recordAlertTrigger(
@@ -376,17 +432,17 @@ async function handlePriceUpdate(data: Buffer) {
       symbol: symbolLower,
       price: currentPrice,
       timestamp,
-      change24h: parseFloat(change24h) || 0,
-      volume24h: parseFloat(volume24h) || 0,
+      change24h: Number.parseFloat(change24h) || 0,
+      volume24h: Number.parseFloat(volume24h) || 0,
       priceChangePercent
     };
 
     // Send to all connected clients
-    clients.forEach(client => {
+    for (const client of clients) {
       if (client.readyState === WebSocket.OPEN) {
         client.send(JSON.stringify(priceData));
       }
-    });
+    }
 
     // Log price update
     logger.info(`${symbol}: $${currentPrice.toFixed(2)} (${priceChangePercent >= 0 ? '+' : ''}${priceChangePercent.toFixed(2)}%)`);
@@ -481,8 +537,8 @@ function connectToBinance() {
         reject(error);
       });
 
-    } catch (error: any) {
-      reject(error);
+    } catch (error: unknown) {
+      reject(error instanceof Error ? error : new Error(String(error)));
     }
   });
 }
@@ -494,8 +550,9 @@ function scheduleReconnect() {
   reconnectInterval = setInterval(async () => {
     try {
       await connectToBinance();
-    } catch (error: any) {
-      logger.error('Reconnection failed:', (error as Error).message);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('Reconnection failed:', message);
     }
   }, 5000);
 }
@@ -506,7 +563,7 @@ wss.on('connection', (ws: WebSocket) => {
   clients.push(ws);
 
   // Send current price data for all symbols
-  priceCache.forEach((data, symbol) => {
+  for (const [symbol, data] of priceCache.entries()) {
     if (ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({
         symbol,
@@ -517,7 +574,7 @@ wss.on('connection', (ws: WebSocket) => {
         priceChangePercent: 0 // Will be calculated on next update
       }));
     }
-  });
+  }
 
   ws.on('message', (message: Buffer) => {
     try {
@@ -588,4 +645,4 @@ process.on('SIGINT', () => {
   });
 });
 
-export { server, wss, clients, priceCache, forceCleanup };
+export { server, wss, clients, priceCache, forceCleanup, latencyStats };
